@@ -45,6 +45,9 @@
 #include "evo_hmistate.h"  /* gate summon to the main Startmenu (evo_hmistate daemon) */
 #include "launcher_ui.h"   /* page + splash rendering, theme detection */
 #include <sys/stat.h>      /* stat() - hot-reload the manifest when it changes */
+#include <sys/socket.h>    /* touch input: UDP :7804 routed from evo_cidtouchd while shown */
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #define DISPLAY_W LUI_W
 #define DISPLAY_H LUI_H
@@ -245,6 +248,76 @@ static int feed_poll(void) {
     return ret;
 }
 
+/* ---------- touch input (the card owns touch while shown) ----------
+ * evo_cidtouchd injects panel-pixel touches into the live HMI UNDER our overlay, so while the card
+ * is shown a tap would select the hidden HMI behind us. The daemon routes d/m/u here (UDP :7804)
+ * whenever our ownership flag exists. Model: a horizontal SWIPE scrolls the selection through the
+ * row (one tile per PITCH dragged, "grab the row"); a TAP on a tile launches it; a tap off the card
+ * closes the page. Vertical/knob navigation is unchanged. */
+#define TOUCH_PORT 7804
+#define TOUCH_FLAG "/dev/shmem/evo_launcher_up"
+#define TAP_SLOP   24
+#define LCARD_X    56
+#define LCARD_Y    46
+#define LCARD_W    (DISPLAY_W - 2 * LCARD_X)
+#define LCARD_H    448
+static int g_tsock = -1;
+static int g_t_down = 0, g_t_startx = 0, g_t_starty = 0, g_t_sel0 = 0, g_t_moved = 0, g_t_lx = 0, g_t_ly = 0;
+
+static void touch_own(int on) {       /* tell the daemon whether to route touch to us */
+    if (on) { int fd = open(TOUCH_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+              if (fd >= 0) { if (write(fd, "1", 1)) {} close(fd); } }
+    else    { unlink(TOUCH_FLAG); }
+}
+static void touch_open(void) {
+    g_tsock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_tsock < 0) return;
+    int fl = fcntl(g_tsock, F_GETFL, 0); fcntl(g_tsock, F_SETFL, fl | O_NONBLOCK);
+    struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET;
+    a.sin_addr.s_addr = INADDR_ANY; a.sin_port = htons(TOUCH_PORT);
+    if (bind(g_tsock, (struct sockaddr*)&a, sizeof a) < 0) { close(g_tsock); g_tsock = -1; }
+}
+static int iabs_(int v) { return v < 0 ? -v : v; }
+static int off_card(int x, int y) { return x < LCARD_X || x >= LCARD_X + LCARD_W || y < LCARD_Y || y >= LCARD_Y + LCARD_H; }
+/* drain the touch socket; returns 0 none, 2 launch (g_sel set), 3 dismiss. Only acts while shown. */
+static int touch_poll(void) {
+    if (g_tsock < 0) return 0;
+    char buf[128]; int ret = 0;
+    for (;;) {
+        int n = recv(g_tsock, buf, sizeof(buf) - 1, 0);
+        if (n <= 0) break;
+        buf[n] = 0;
+        char *sv = 0, *l = strtok_r(buf, "\r\n", &sv);
+        while (l) {
+            int x, y;
+            if (!g_state) { l = strtok_r(0, "\r\n", &sv); continue; }   /* drain while hidden */
+            if (l[0] == 'd' && sscanf(l + 1, "%d %d", &x, &y) == 2) {
+                g_t_down = 1; g_t_moved = 0; g_t_startx = x; g_t_starty = y; g_t_lx = x; g_t_ly = y;
+                g_t_sel0 = g_sel;
+            } else if (l[0] == 'm' && g_t_down && sscanf(l + 1, "%d %d", &x, &y) == 2) {
+                g_t_lx = x; g_t_ly = y;
+                int dx = x - g_t_startx, dy = y - g_t_starty;
+                if (iabs_(dx) > TAP_SLOP || iabs_(dy) > TAP_SLOP) g_t_moved = 1;
+                int pitch = lui_pitch(g_ui); if (pitch < 1) pitch = 212;
+                int step = (dx >= 0) ? (dx + pitch / 2) / pitch : -((-dx + pitch / 2) / pitch);  /* rounded */
+                int target = g_t_sel0 - step;                    /* drag the row: finger left = go forward */
+                if (target < 0) target = 0;
+                if (target >= g_ntiles) target = g_ntiles - 1;
+                g_sel = target;
+            } else if (l[0] == 'u') {
+                if (g_t_down && !g_t_moved) {                    /* a tap (no real drag) */
+                    int t = lui_hit(g_ui, g_t_lx, g_t_ly);
+                    if (t >= 0) { g_sel = t; ret = 2; }          /* tap a tile -> launch it */
+                    else if (off_card(g_t_lx, g_t_ly)) ret = 3;  /* tap off the card -> close */
+                }
+                g_t_down = 0;
+            }
+            l = strtok_r(0, "\r\n", &sv);
+        }
+    }
+    return ret;
+}
+
 /* ---------- launch a tile WITHOUT tearing down our overlay ----------
  * The OLD approach destroyed our overlay, _exit(0)'d, and let the supervisor respawn a fresh
  * launcher.  Two bugs fell out of that: (a) re-initializing graphics right after the app
@@ -264,6 +337,7 @@ static void present_both_transparent(void);   /* defined below */
 static void restore_hmi_idle(void) {
     if (g_feed) g_feed->grab_until = 0;   /* release the knob to the HMI (clear any stale grab) */
     present_both_transparent();           /* render a fully-transparent frame -> live HMI shows through */
+    touch_own(0);                         /* release touch back to the HMI */
     g_state = 0;
 }
 
@@ -278,6 +352,7 @@ static void render_launching(unsigned t_ms) {
 static void launch(const char *cmd, const char *name) {
     log_frame_stats();
     if (g_feed) g_feed->grab_until = 0;      /* release the knob to the app */
+    touch_own(0);                            /* app owns the screen; stop grabbing touch */
     g_state = 0;
 
     /* 1) splash on our (still-alive) overlay - covers the OEM HMI during the app's init */
@@ -373,6 +448,7 @@ static int show_page(void) {                    /* grab the knob + mark shown; t
      * there; "summon" just grabs the knob and flips state so the render loop draws the dimmed card over
      * the still-visible HMI.  No raise_to_top, no presentation mode - that alpha/dimmed-HMI look is the
      * whole point ("felt more integrated"). */
+    touch_own(1);                               /* route injected touch to us, not the HMI behind */
     g_state = 1;
     g_show_t0 = evo_now_ms();                   /* the loop fades the card in from here */
     return 0;
@@ -407,6 +483,8 @@ int main(int argc, char **argv) {
     }
     evo_graphics_init();
     feed_open();
+    touch_open();              /* UDP :7804 for touch routed from evo_cidtouchd while shown */
+    touch_own(0);              /* start released (daemon injects to the HMI until summoned) */
     hmistate_open();
     printf("[LAUNCH] %d tiles, mode=%s, feed %s, gate %s\n", g_ntiles,
            daemon_mode ? "daemon(resident)" : "page", g_feed ? "mapped" : "unavailable",
@@ -426,6 +504,7 @@ int main(int argc, char **argv) {
      * grab + render the dimmed card; dismiss = render transparent + release.  No ILM churn. */
     while (g_running) {
         int act = feed_poll();
+        { int t = touch_poll(); if (t) act = t; }   /* touch while shown: 2 = launch, 3 = dismiss */
         if (!g_state) {                          /* hidden: idle until up/down */
             if (act == 1) {
                 if (gate_allows_summon()) { printf("[LAUNCH] summon\n"); fflush(stdout); reload_manifest_if_changed(); show_page(); }

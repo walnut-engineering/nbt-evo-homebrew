@@ -43,6 +43,11 @@ void        lui_set_items(lui_t *u, const struct lui_item *items, int n);
  * navigation; selection is a plain index). */
 int         lui_visible_count(const lui_t *u);
 
+/* Touch helpers: the tile index under panel pixel (x,y) with generous hit zones
+ * (or -1 for none), and the tile-to-tile pitch in px (one "tile" of swipe). */
+int         lui_hit(const lui_t *u, int x, int y);
+int         lui_pitch(const lui_t *u);
+
 /* Draw the page. sel = selected entry, now_ms = monotonic time (drives the
  * selection glow), alpha = 0..255 whole-page opacity for fade in / fade out. */
 void        lui_render_page(lui_t *u, uint32_t *fb, int sel, unsigned now_ms, unsigned alpha);

@@ -73,6 +73,9 @@ supervise() {   # $1 = name, $2.. = command
 # page only opens from there (not a notification/submenu). The launcher fail-opens if it is absent.
 supervise evo_hmistate $E/evo_hmistate -daemon &
 supervise evo_launcher $E/evo_launcher -daemon &
+# Touch interposer: UDP :7802 -> HMI touch via loopback (bimmulator format), and routes touch to
+# the launcher card while it is shown. Fed by the deck's forwarder (deck getevent -> :7802).
+[ -x $E/evo_cidtouchd ] && supervise evo_cidtouchd $E/evo_cidtouchd &
 # Xbox wireless controllers (optional): only if the daemon and the adapter's firmware
 # are installed. -w waits for the adapter to be plugged in; the daemon exits cleanly
 # when it is unplugged and is started again here, waiting for the next one.

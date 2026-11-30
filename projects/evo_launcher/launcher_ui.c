@@ -534,6 +534,20 @@ void lui_destroy(lui_t *u) {
 }
 const char *lui_theme_desc(const lui_t *u) { return u->desc; }
 int lui_visible_count(const lui_t *u) { (void)u; return VIS; }
+static int tile_x(const lui_t *u, int vis);   /* forward decl (defined below) */
+int lui_pitch(const lui_t *u) { (void)u; return PITCH; }
+/* which tile is under panel (x,y)? generous zones: the full PITCH horizontally, tile+label
+ * vertically. Uses the live scroll window (u->first). -1 = none. */
+int lui_hit(const lui_t *u, int x, int y) {
+    int v;
+    if (!u) return -1;
+    if (y < TILE_Y - 18 || y >= TILE_Y + TILE + 70) return -1;
+    for (v = 0; v < VIS && u->first + v < u->n; v++) {
+        int tx = tile_x(u, v);
+        if (x >= tx - (PITCH - TILE) / 2 && x < tx + TILE + (PITCH - TILE) / 2) return u->first + v;
+    }
+    return -1;
+}
 void lui_set_items(lui_t *u, const struct lui_item *items, int n) {
     u->items = items; u->n = n < 0 ? 0 : n; u->base_ok = 0; u->first = 0; u->last_sel = -1;
 }
